@@ -23,9 +23,6 @@
 
 #ifdef SDL_GPU_VULKAN
 
-// Needed for VK_KHR_portability_subset
-#define VK_ENABLE_BETA_EXTENSIONS
-
 #define VK_NO_PROTOTYPES
 #include "../../video/khronos/vulkan/vulkan.h"
 
@@ -62,8 +59,6 @@ typedef struct VulkanExtensions
 
     // Core since 1.2, but requires annoying paperwork to implement
     Uint8 KHR_driver_properties;
-    // Only required for special implementations (i.e. MoltenVK)
-    Uint8 KHR_portability_subset;
     // Only required to detect devices using Dozen D3D12 driver
     Uint8 MSFT_layered_driver;
     // Only required for decoding HDR ASTC textures
@@ -151,7 +146,7 @@ static VkFormat SDLToVK_TextureFormat[] = {
     VK_FORMAT_R8G8B8A8_SRGB,               // R8G8B8A8_UNORM_SRGB
     VK_FORMAT_B8G8R8A8_SRGB,               // B8G8R8A8_UNORM_SRGB
     VK_FORMAT_BC1_RGBA_SRGB_BLOCK,         // BC1_UNORM_SRGB
-    VK_FORMAT_BC2_SRGB_BLOCK,              // BC3_UNORM_SRGB
+    VK_FORMAT_BC2_SRGB_BLOCK,              // BC2_UNORM_SRGB
     VK_FORMAT_BC3_SRGB_BLOCK,              // BC3_UNORM_SRGB
     VK_FORMAT_BC7_SRGB_BLOCK,              // BC7_UNORM_SRGB
     VK_FORMAT_D16_UNORM,                   // D16_UNORM
@@ -1154,7 +1149,6 @@ struct VulkanRenderer
     bool supportsDebugUtils;
     bool supportsColorspace;
     bool supportsPhysicalDeviceProperties2;
-    bool supportsPortabilityEnumeration;
     bool supportsFillModeNonSolid;
     bool supportsMultiDrawIndirect;
 
@@ -2437,9 +2431,9 @@ static void VULKAN_INTERNAL_TrackBuffer(
         buffer->referenceCount);
 }
 
-// Use this function when a GPU buffer is part of a transfer operation.
+// Use this function when a GPU buffer is part of a transfer or write operation.
 // Note that this isn't for transfer buffers, those don't need to refcount their allocations.
-static void VULKAN_INTERNAL_TrackBufferTransfer(
+static void VULKAN_INTERNAL_TrackBufferMemory(
     VulkanCommandBuffer *commandBuffer,
     VulkanBuffer *buffer)
 {
@@ -2465,8 +2459,8 @@ static void VULKAN_INTERNAL_TrackTexture(
         texture->referenceCount);
 }
 
-// Use this when a texture is part of a transfer operation.
-static void VULKAN_INTERNAL_TrackTextureTransfer(
+// Use this when a texture is part of a transfer or write operation.
+static void VULKAN_INTERNAL_TrackTextureMemory(
     VulkanCommandBuffer *commandBuffer,
     VulkanTexture *texture)
 {
@@ -2574,9 +2568,9 @@ static void VULKAN_INTERNAL_TrackUniformBuffer(
  * These indicate the current usage of that resource on the command buffer.
  * The transition from one usage mode to another indicates how the barrier should be constructed.
  *
- * For buffer reads, read usage modes can be combined. 
+ * For buffer reads, read usage modes can be combined.
  * This can be a useful shortcut in certain cases, like when reading GLTF data.
- * 
+ *
  * Pipeline barriers cannot be inserted during a render pass, but they can be inserted
  * during a compute or copy pass.
  *
@@ -2836,9 +2830,9 @@ static void VULKAN_INTERNAL_FullTextureMemoryBarrier(
         sourceUsageMode,
         destinationUsageMode,
         0,
-        texture->levelCount,
+        VK_REMAINING_MIP_LEVELS,
         0,
-        texture->layerCount,
+        VK_REMAINING_ARRAY_LAYERS,
         texture);
 }
 
@@ -2879,13 +2873,13 @@ static VulkanBufferUsageModeFlags VULKAN_INTERNAL_DefaultBufferUsageMode(
 
     if (buffer->usage & SDL_GPU_BUFFERUSAGE_VERTEX) {
         flags |= VULKAN_BUFFER_USAGE_MODE_VERTEX_READ;
-    } 
+    }
     if (buffer->usage & SDL_GPU_BUFFERUSAGE_INDEX) {
         flags |= VULKAN_BUFFER_USAGE_MODE_INDEX_READ;
     }
     if (buffer->usage & SDL_GPU_BUFFERUSAGE_INDIRECT) {
         flags |= VULKAN_BUFFER_USAGE_MODE_INDIRECT;
-    } 
+    }
     if (buffer->usage & SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ) {
         flags |= VULKAN_BUFFER_USAGE_MODE_GRAPHICS_STORAGE_READ;
     }
@@ -2896,7 +2890,7 @@ static VulkanBufferUsageModeFlags VULKAN_INTERNAL_DefaultBufferUsageMode(
     // If no read flags are set, read-write can be the default.
     if (!flags && buffer->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE) {
         flags = VULKAN_BUFFER_USAGE_MODE_COMPUTE_STORAGE_READ_WRITE;
-    } 
+    }
 
     if (!flags) {
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "Buffer has no default usage mode!");
@@ -4321,7 +4315,7 @@ static VulkanBuffer *VULKAN_INTERNAL_CreateBuffer(
 
     SDL_SetAtomicInt(&buffer->referenceCount, 0);
 
-    if (renderer->debugMode && renderer->supportsDebugUtils && debugName != NULL) {
+    if (renderer->supportsDebugUtils && debugName != NULL) {
         VkDebugUtilsObjectNameInfoEXT nameInfo;
         nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
         nameInfo.pNext = NULL;
@@ -4794,7 +4788,7 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
     swapchainCreateInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     swapchainCreateInfo.queueFamilyIndexCount = 0;
     swapchainCreateInfo.pQueueFamilyIndices = NULL;
-#ifdef SDL_PLATFORM_ANDROID
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_OPENHARMONY)
     swapchainCreateInfo.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 #else
     swapchainCreateInfo.preTransform = swapchainSupportDetails.capabilities.currentTransform;
@@ -5613,7 +5607,7 @@ static void VULKAN_INTERNAL_SetBufferName(
 {
     VkDebugUtilsObjectNameInfoEXT nameInfo;
 
-    if (renderer->debugMode && renderer->supportsDebugUtils) {
+    if (renderer->supportsDebugUtils) {
         nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
         nameInfo.pNext = NULL;
         nameInfo.pObjectName = text;
@@ -5633,24 +5627,15 @@ static void VULKAN_SetBufferName(
 {
     VulkanRenderer *renderer = (VulkanRenderer *)driverData;
     VulkanBufferContainer *container = (VulkanBufferContainer *)buffer;
-    size_t textLength = SDL_strlen(text) + 1;
 
-    if (renderer->debugMode && renderer->supportsDebugUtils) {
-        container->debugName = SDL_realloc(
-            container->debugName,
-            textLength);
+    SDL_free(container->debugName);
+    container->debugName = SDL_strdup(text);
 
-        SDL_utf8strlcpy(
-            container->debugName,
-            text,
-            textLength);
-
-        for (Uint32 i = 0; i < container->bufferCount; i += 1) {
-            VULKAN_INTERNAL_SetBufferName(
-                renderer,
-                container->buffers[i],
-                text);
-        }
+    for (Uint32 i = 0; i < container->bufferCount; i += 1) {
+        VULKAN_INTERNAL_SetBufferName(
+            renderer,
+            container->buffers[i],
+            text);
     }
 }
 
@@ -5661,7 +5646,7 @@ static void VULKAN_INTERNAL_SetTextureName(
 {
     VkDebugUtilsObjectNameInfoEXT nameInfo;
 
-    if (renderer->debugMode && renderer->supportsDebugUtils) {
+    if (renderer->supportsDebugUtils) {
         nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
         nameInfo.pNext = NULL;
         nameInfo.pObjectName = text;
@@ -5681,24 +5666,15 @@ static void VULKAN_SetTextureName(
 {
     VulkanRenderer *renderer = (VulkanRenderer *)driverData;
     VulkanTextureContainer *container = (VulkanTextureContainer *)texture;
-    size_t textLength = SDL_strlen(text) + 1;
 
-    if (renderer->debugMode && renderer->supportsDebugUtils) {
-        container->debugName = SDL_realloc(
-            container->debugName,
-            textLength);
+    SDL_free(container->debugName);
+    container->debugName = SDL_strdup(text);
 
-        SDL_utf8strlcpy(
-            container->debugName,
-            text,
-            textLength);
-
-        for (Uint32 i = 0; i < container->textureCount; i += 1) {
-            VULKAN_INTERNAL_SetTextureName(
-                renderer,
-                container->textures[i],
-                text);
-        }
+    for (Uint32 i = 0; i < container->textureCount; i += 1) {
+        VULKAN_INTERNAL_SetTextureName(
+            renderer,
+            container->textures[i],
+            text);
     }
 }
 
@@ -5753,7 +5729,8 @@ static void VULKAN_PopDebugGroup(
 
 static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
     VulkanRenderer *renderer,
-    const SDL_GPUTextureCreateInfo *createinfo)
+    const SDL_GPUTextureCreateInfo *createinfo,
+    const char *debugName)
 {
     VkResult vulkanResult;
     VkImageCreateInfo imageCreateInfo;
@@ -5965,17 +5942,8 @@ static VulkanTexture *VULKAN_INTERNAL_CreateTexture(
     }
 
     // Set debug name if applicable
-    if (renderer->debugMode && renderer->supportsDebugUtils && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING)) {
-        VkDebugUtilsObjectNameInfoEXT nameInfo;
-        nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
-        nameInfo.pNext = NULL;
-        nameInfo.pObjectName = SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING, NULL);
-        nameInfo.objectType = VK_OBJECT_TYPE_IMAGE;
-        nameInfo.objectHandle = (uint64_t)texture->image;
-
-        renderer->vkSetDebugUtilsObjectNameEXT(
-            renderer->logicalDevice,
-            &nameInfo);
+    if (debugName != NULL) {
+        VULKAN_INTERNAL_SetTextureName(renderer, texture, debugName);
     }
 
     return texture;
@@ -6044,7 +6012,8 @@ static void VULKAN_INTERNAL_CycleActiveTexture(
     // No texture is available, generate a new one.
     texture = VULKAN_INTERNAL_CreateTexture(
         renderer,
-        &container->header.info);
+        &container->header.info,
+        container->debugName);
 
     if (!texture) {
         return;
@@ -6658,7 +6627,7 @@ static SDL_GPUGraphicsPipeline *VULKAN_CreateGraphicsPipeline(
 
     SDL_SetAtomicInt(&graphicsPipeline->referenceCount, 0);
 
-    if (renderer->debugMode && renderer->supportsDebugUtils && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING)) {
+    if (renderer->supportsDebugUtils && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING)) {
         VkDebugUtilsObjectNameInfoEXT nameInfo;
         nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
         nameInfo.pNext = NULL;
@@ -6785,7 +6754,7 @@ static SDL_GPUComputePipeline *VULKAN_CreateComputePipeline(
 
     SDL_SetAtomicInt(&vulkanComputePipeline->referenceCount, 0);
 
-    if (renderer->debugMode && renderer->supportsDebugUtils && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING)) {
+    if (renderer->supportsDebugUtils && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING)) {
         VkDebugUtilsObjectNameInfoEXT nameInfo;
         nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
         nameInfo.pNext = NULL;
@@ -6850,7 +6819,7 @@ static SDL_GPUSampler *VULKAN_CreateSampler(
 
     SDL_SetAtomicInt(&vulkanSampler->referenceCount, 0);
 
-    if (renderer->debugMode && renderer->supportsDebugUtils && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING)) {
+    if (renderer->supportsDebugUtils && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING)) {
         VkDebugUtilsObjectNameInfoEXT nameInfo;
         nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
         nameInfo.pNext = NULL;
@@ -6910,7 +6879,7 @@ static SDL_GPUShader *VULKAN_CreateShader(
 
     SDL_SetAtomicInt(&vulkanShader->referenceCount, 0);
 
-    if (renderer->debugMode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_SHADER_CREATE_NAME_STRING)) {
+    if (renderer->supportsDebugUtils && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_SHADER_CREATE_NAME_STRING)) {
         VkDebugUtilsObjectNameInfoEXT nameInfo;
         nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
         nameInfo.pNext = NULL;
@@ -6947,7 +6916,8 @@ static SDL_GPUTexture *VULKAN_CreateTexture(
 
     texture = VULKAN_INTERNAL_CreateTexture(
         renderer,
-        createinfo);
+        createinfo,
+        SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING, NULL));
 
     if (texture == NULL) {
         return NULL;
@@ -7387,8 +7357,8 @@ static VulkanFramebuffer *VULKAN_INTERNAL_FetchFramebuffer(
             VulkanTextureContainer *resolveTextureContainer = (VulkanTextureContainer *)colorTargetInfos[i].resolve_texture;
             VulkanTextureSubresource *resolveSubresource = VULKAN_INTERNAL_FetchTextureSubresource(
                 resolveTextureContainer,
-                colorTargetInfos[i].layer_or_depth_plane,
-                colorTargetInfos[i].mip_level);
+                colorTargetInfos[i].resolve_layer,
+                colorTargetInfos[i].resolve_mip_level);
 
             key.resolveAttachmentViews[key.numResolveAttachments] = resolveSubresource->renderTargetViews[0];
             key.numResolveAttachments += 1;
@@ -7965,6 +7935,7 @@ static void VULKAN_BeginRenderPass(
         vulkanCommandBuffer->colorAttachmentSubresources[vulkanCommandBuffer->colorAttachmentSubresourceCount] = subresource;
         vulkanCommandBuffer->colorAttachmentSubresourceCount += 1;
         VULKAN_INTERNAL_TrackTexture(vulkanCommandBuffer, subresource->parent);
+        VULKAN_INTERNAL_TrackTextureMemory(vulkanCommandBuffer, subresource->parent);
         totalColorAttachmentCount += 1;
         clearCount += 1;
 
@@ -7982,6 +7953,7 @@ static void VULKAN_BeginRenderPass(
             vulkanCommandBuffer->resolveAttachmentSubresources[vulkanCommandBuffer->resolveAttachmentSubresourceCount] = resolveSubresource;
             vulkanCommandBuffer->resolveAttachmentSubresourceCount += 1;
             VULKAN_INTERNAL_TrackTexture(vulkanCommandBuffer, resolveSubresource->parent);
+            VULKAN_INTERNAL_TrackTextureMemory(vulkanCommandBuffer, resolveSubresource->parent);
             totalColorAttachmentCount += 1;
             clearCount += 1;
         }
@@ -8000,6 +7972,7 @@ static void VULKAN_BeginRenderPass(
 
         vulkanCommandBuffer->depthStencilAttachmentSubresource = subresource;
         VULKAN_INTERNAL_TrackTexture(vulkanCommandBuffer, subresource->parent);
+        VULKAN_INTERNAL_TrackTextureMemory(vulkanCommandBuffer, subresource->parent);
         clearCount += 1;
     }
 
@@ -8320,6 +8293,9 @@ static void VULKAN_BeginComputePass(
         VULKAN_INTERNAL_TrackTexture(
             vulkanCommandBuffer,
             subresource->parent);
+        VULKAN_INTERNAL_TrackTextureMemory(
+            vulkanCommandBuffer,
+            subresource->parent);
     }
 
     for (i = 0; i < numStorageBufferBindings; i += 1) {
@@ -8335,6 +8311,9 @@ static void VULKAN_BeginComputePass(
         vulkanCommandBuffer->readWriteComputeStorageBufferBindings[i] = buffer->buffer;
 
         VULKAN_INTERNAL_TrackBuffer(
+            vulkanCommandBuffer,
+            buffer);
+        VULKAN_INTERNAL_TrackBufferMemory(
             vulkanCommandBuffer,
             buffer);
     }
@@ -8929,7 +8908,7 @@ static void VULKAN_UploadToTexture(
 
     VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, transferBufferContainer->activeBuffer);
     VULKAN_INTERNAL_TrackTexture(vulkanCommandBuffer, vulkanTextureSubresource->parent);
-    VULKAN_INTERNAL_TrackTextureTransfer(vulkanCommandBuffer, vulkanTextureSubresource->parent);
+    VULKAN_INTERNAL_TrackTextureMemory(vulkanCommandBuffer, vulkanTextureSubresource->parent);
 }
 
 static void VULKAN_UploadToBuffer(
@@ -8972,7 +8951,7 @@ static void VULKAN_UploadToBuffer(
 
     VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, transferBufferContainer->activeBuffer);
     VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, vulkanBuffer);
-    VULKAN_INTERNAL_TrackBufferTransfer(vulkanCommandBuffer, vulkanBuffer);
+    VULKAN_INTERNAL_TrackBufferMemory(vulkanCommandBuffer, vulkanBuffer);
 }
 
 // Readback
@@ -9032,7 +9011,7 @@ static void VULKAN_DownloadFromTexture(
 
     VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, transferBufferContainer->activeBuffer);
     VULKAN_INTERNAL_TrackTexture(vulkanCommandBuffer, vulkanTextureSubresource->parent);
-    VULKAN_INTERNAL_TrackTextureTransfer(vulkanCommandBuffer, vulkanTextureSubresource->parent);
+    VULKAN_INTERNAL_TrackTextureMemory(vulkanCommandBuffer, vulkanTextureSubresource->parent);
 }
 
 static void VULKAN_DownloadFromBuffer(
@@ -9072,7 +9051,7 @@ static void VULKAN_DownloadFromBuffer(
 
     VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, transferBufferContainer->activeBuffer);
     VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, bufferContainer->activeBuffer);
-    VULKAN_INTERNAL_TrackBufferTransfer(vulkanCommandBuffer, bufferContainer->activeBuffer);
+    VULKAN_INTERNAL_TrackBufferMemory(vulkanCommandBuffer, bufferContainer->activeBuffer);
 }
 
 static void VULKAN_CopyTextureToTexture(
@@ -9151,8 +9130,8 @@ static void VULKAN_CopyTextureToTexture(
 
     VULKAN_INTERNAL_TrackTexture(vulkanCommandBuffer, srcSubresource->parent);
     VULKAN_INTERNAL_TrackTexture(vulkanCommandBuffer, dstSubresource->parent);
-    VULKAN_INTERNAL_TrackTextureTransfer(vulkanCommandBuffer, srcSubresource->parent);
-    VULKAN_INTERNAL_TrackTextureTransfer(vulkanCommandBuffer, dstSubresource->parent);
+    VULKAN_INTERNAL_TrackTextureMemory(vulkanCommandBuffer, srcSubresource->parent);
+    VULKAN_INTERNAL_TrackTextureMemory(vulkanCommandBuffer, dstSubresource->parent);
 }
 
 static void VULKAN_CopyBufferToBuffer(
@@ -9206,8 +9185,8 @@ static void VULKAN_CopyBufferToBuffer(
 
     VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, srcContainer->activeBuffer);
     VULKAN_INTERNAL_TrackBuffer(vulkanCommandBuffer, dstBuffer);
-    VULKAN_INTERNAL_TrackBufferTransfer(vulkanCommandBuffer, srcContainer->activeBuffer);
-    VULKAN_INTERNAL_TrackBufferTransfer(vulkanCommandBuffer, dstBuffer);
+    VULKAN_INTERNAL_TrackBufferMemory(vulkanCommandBuffer, srcContainer->activeBuffer);
+    VULKAN_INTERNAL_TrackBufferMemory(vulkanCommandBuffer, dstBuffer);
 }
 
 static void VULKAN_GenerateMipmaps(
@@ -9255,16 +9234,16 @@ static void VULKAN_GenerateMipmaps(
             blit.srcOffsets[0].y = 0;
             blit.srcOffsets[0].z = depth;
 
-            blit.srcOffsets[1].x = container->header.info.width >> (level - 1);
-            blit.srcOffsets[1].y = container->header.info.height >> (level - 1);
+            blit.srcOffsets[1].x = SDL_max(1u, container->header.info.width >> (level - 1));
+            blit.srcOffsets[1].y = SDL_max(1u, container->header.info.height >> (level - 1));
             blit.srcOffsets[1].z = depth + 1;
 
             blit.dstOffsets[0].x = 0;
             blit.dstOffsets[0].y = 0;
             blit.dstOffsets[0].z = depth;
 
-            blit.dstOffsets[1].x = container->header.info.width >> level;
-            blit.dstOffsets[1].y = container->header.info.height >> level;
+            blit.dstOffsets[1].x = SDL_max(1u, container->header.info.width >> level);
+            blit.dstOffsets[1].y = SDL_max(1u, container->header.info.height >> level);
             blit.dstOffsets[1].z = depth + 1;
 
             blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -9301,8 +9280,8 @@ static void VULKAN_GenerateMipmaps(
 
             VULKAN_INTERNAL_TrackTexture(vulkanCommandBuffer, srcTextureSubresource->parent);
             VULKAN_INTERNAL_TrackTexture(vulkanCommandBuffer, dstTextureSubresource->parent);
-            VULKAN_INTERNAL_TrackTextureTransfer(vulkanCommandBuffer, srcTextureSubresource->parent);
-            VULKAN_INTERNAL_TrackTextureTransfer(vulkanCommandBuffer, dstTextureSubresource->parent);
+            VULKAN_INTERNAL_TrackTextureMemory(vulkanCommandBuffer, srcTextureSubresource->parent);
+            VULKAN_INTERNAL_TrackTextureMemory(vulkanCommandBuffer, dstTextureSubresource->parent);
 
         }
     }
@@ -9970,7 +9949,8 @@ static bool VULKAN_ClaimWindow(
         }
 
         Uint32 createSwapchainResult = VULKAN_INTERNAL_CreateSwapchain(renderer, windowData);
-        if (createSwapchainResult == 1) {
+        if (createSwapchainResult == 1 ||
+            createSwapchainResult == VULKAN_INTERNAL_TRY_AGAIN) {
             SDL_SetPointerProperty(SDL_GetWindowProperties(window), WINDOW_PROPERTY_DATA, windowData);
 
             SDL_LockMutex(renderer->windowLock);
@@ -9987,9 +9967,10 @@ static bool VULKAN_ClaimWindow(
 
             SDL_AddWindowEventWatch(SDL_WINDOW_EVENT_WATCH_NORMAL, VULKAN_INTERNAL_OnWindowResize, window);
 
-            return true;
-        } else if (createSwapchainResult == VULKAN_INTERNAL_TRY_AGAIN) {
-            windowData->needsSwapchainRecreate = true;
+            if (createSwapchainResult == VULKAN_INTERNAL_TRY_AGAIN) {
+                // We successfully claimed the window, but we'll need to recreate the swap chain
+                windowData->needsSwapchainRecreate = true;
+            }
             return true;
         } else {
             // Failed to create swapchain, destroy surface and free data
@@ -11082,6 +11063,13 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
                     VULKAN_BUFFER_USAGE_MODE_COPY_DESTINATION,
                     newBuffer);
 
+                // Need to transition the old buffer in case it is read by a separate command buffer.
+                VULKAN_INTERNAL_BufferTransitionToDefaultUsage(
+                    renderer,
+                    commandBuffer,
+                    VULKAN_BUFFER_USAGE_MODE_COPY_SOURCE,
+                    currentRegion->vulkanBuffer);
+
                 VULKAN_INTERNAL_TrackBuffer(commandBuffer, currentRegion->vulkanBuffer);
                 VULKAN_INTERNAL_TrackBuffer(commandBuffer, newBuffer);
             }
@@ -11106,7 +11094,8 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
         } else if (!currentRegion->isBuffer && !currentRegion->vulkanTexture->markedForDestroy) {
             VulkanTexture *newTexture = VULKAN_INTERNAL_CreateTexture(
                 renderer,
-                &currentRegion->vulkanTexture->container->header.info);
+                &currentRegion->vulkanTexture->container->header.info,
+                currentRegion->vulkanTexture->container->debugName);
 
             if (newTexture == NULL) {
                 SDL_UnlockMutex(renderer->allocatorLock);
@@ -11145,7 +11134,7 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
                 imageCopy.srcSubresource.mipLevel = srcSubresource->level;
                 imageCopy.extent.width = SDL_max(1, info.width >> srcSubresource->level);
                 imageCopy.extent.height = SDL_max(1, info.height >> srcSubresource->level);
-                imageCopy.extent.depth = info.type == SDL_GPU_TEXTURETYPE_3D ? info.layer_count_or_depth : 1;
+                imageCopy.extent.depth = info.type == SDL_GPU_TEXTURETYPE_3D ? SDL_max(1, info.layer_count_or_depth >> srcSubresource->level) : 1;
                 imageCopy.dstOffset.x = 0;
                 imageCopy.dstOffset.y = 0;
                 imageCopy.dstOffset.z = 0;
@@ -11172,6 +11161,13 @@ static bool VULKAN_INTERNAL_DefragmentMemory(
                 commandBuffer,
                 VULKAN_TEXTURE_USAGE_MODE_COPY_DESTINATION,
                 newTexture);
+
+            // Need to transition the old texture in case it is read by a separate command buffer.
+            VULKAN_INTERNAL_TextureTransitionToDefaultUsage(
+                renderer,
+                commandBuffer,
+                VULKAN_TEXTURE_USAGE_MODE_COPY_SOURCE,
+                currentRegion->vulkanTexture);
 
             // re-point original container to new texture
             newTexture->container = currentRegion->vulkanTexture->container;
@@ -11254,7 +11250,7 @@ static inline Uint8 CheckDeviceExtensions(
         supports->ext = 1;                   \
     }
         CHECK(KHR_swapchain)
-        else CHECK(KHR_maintenance1) else CHECK(KHR_driver_properties) else CHECK(KHR_portability_subset) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr)
+        else CHECK(KHR_maintenance1) else CHECK(KHR_driver_properties) else CHECK(MSFT_layered_driver) else CHECK(EXT_texture_compression_astc_hdr)
 #undef CHECK
     }
 
@@ -11268,7 +11264,6 @@ static inline Uint32 GetDeviceExtensionCount(VulkanExtensions *supports)
         supports->KHR_swapchain +
         supports->KHR_maintenance1 +
         supports->KHR_driver_properties +
-        supports->KHR_portability_subset +
         supports->MSFT_layered_driver +
         supports->EXT_texture_compression_astc_hdr);
 }
@@ -11285,7 +11280,6 @@ static inline void CreateDeviceExtensionArray(
     CHECK(KHR_swapchain)
     CHECK(KHR_maintenance1)
     CHECK(KHR_driver_properties)
-    CHECK(KHR_portability_subset)
     CHECK(MSFT_layered_driver)
     CHECK(EXT_texture_compression_astc_hdr)
 #undef CHECK
@@ -11311,7 +11305,6 @@ static Uint8 VULKAN_INTERNAL_CheckInstanceExtensions(
     bool *supportsDebugUtils,
     bool *supportsColorspace,
     bool *supportsPhysicalDeviceProperties2,
-    bool *supportsPortabilityEnumeration,
     int *firstUnsupportedExtensionIndex)
 {
     Uint32 extensionCount, i;
@@ -11355,12 +11348,6 @@ static Uint8 VULKAN_INTERNAL_CheckInstanceExtensions(
     // Only needed for KHR_driver_properties!
     *supportsPhysicalDeviceProperties2 = SupportsInstanceExtension(
         VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
-        availableExtensions,
-        extensionCount);
-
-    // Only needed for MoltenVK!
-    *supportsPortabilityEnumeration = SupportsInstanceExtension(
-        VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
         availableExtensions,
         extensionCount);
 
@@ -11813,6 +11800,15 @@ static bool VULKAN_INTERNAL_TryAddDeviceFeatures_Vulkan_11(VkPhysicalDeviceFeatu
         hasAdded = true;
     } break;
 
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
+    {
+        VkPhysicalDeviceVulkan11Features *newFeatures = (VkPhysicalDeviceVulkan11Features *)src;
+        VULKAN_INTERNAL_AddDeviceFeatures(&dst11->storageBuffer16BitAccess,
+                                          &dst11->shaderDrawParameters,
+                                          &newFeatures->storageBuffer16BitAccess);
+        hasAdded = true;
+    } break;
+
     default:
         break;
     }
@@ -11828,19 +11824,10 @@ static bool VULKAN_INTERNAL_TryAddDeviceFeatures_Vulkan_12_Or_Later(VkPhysicalDe
                                                                     VkBaseOutStructure *src)
 {
     int minorVersion = VK_API_VERSION_MINOR(apiVersion);
-    SDL_assert(apiVersion >= 2);
+    SDL_assert(minorVersion >= 2);
     bool hasAdded = VULKAN_INTERNAL_TryAddDeviceFeatures_Vulkan_11(dst10, dst11, src);
     if (!hasAdded) {
         switch (src->sType) {
-        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
-        {
-            VkPhysicalDeviceVulkan11Features *newFeatures = (VkPhysicalDeviceVulkan11Features *)src;
-            VULKAN_INTERNAL_AddDeviceFeatures(&dst11->storageBuffer16BitAccess,
-                                              &dst11->shaderDrawParameters,
-                                              &newFeatures->storageBuffer16BitAccess);
-            hasAdded = true;
-        } break;
-
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
         {
             VkPhysicalDeviceVulkan12Features *newFeatures = (VkPhysicalDeviceVulkan12Features *)src;
@@ -11973,13 +11960,12 @@ static Uint8 VULKAN_INTERNAL_CreateInstance(VulkanRenderer *renderer, VulkanFeat
      * VK_KHR_get_physical_device_properties2
      * VK_EXT_swapchain_colorspace
      * VK_EXT_debug_utils
-     * VK_KHR_portability_enumeration
      *
      * Plus additional opt-in extensions.
      */
     instanceExtensionNames = SDL_stack_alloc(
         const char *,
-        instanceExtensionCount + 4 + extraInstanceExtensionCount);
+        instanceExtensionCount + 3 + extraInstanceExtensionCount);
     const char** nextInstanceExtensionNamePtr = instanceExtensionNames;
     SDL_memcpy((void *)nextInstanceExtensionNamePtr, originalInstanceExtensionNames, instanceExtensionCount * sizeof(const char *));
     nextInstanceExtensionNamePtr += instanceExtensionCount;
@@ -11996,7 +11982,6 @@ static Uint8 VULKAN_INTERNAL_CreateInstance(VulkanRenderer *renderer, VulkanFeat
             &renderer->supportsDebugUtils,
             &renderer->supportsColorspace,
             &renderer->supportsPhysicalDeviceProperties2,
-            &renderer->supportsPortabilityEnumeration,
             &firstUnsupportedExtensionIndex)) {
         if (renderer->debugMode) {
             SDL_LogError(SDL_LOG_CATEGORY_GPU,
@@ -12030,12 +12015,6 @@ static Uint8 VULKAN_INTERNAL_CreateInstance(VulkanRenderer *renderer, VulkanFeat
         // Append KHR_physical_device_properties2 extension
         *nextInstanceExtensionNamePtr++ = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
         instanceExtensionCount++;
-    }
-
-    if (renderer->supportsPortabilityEnumeration) {
-        *nextInstanceExtensionNamePtr++ = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
-        instanceExtensionCount++;
-        createFlags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     }
 
     createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -12119,8 +12098,8 @@ static bool VULKAN_INTERNAL_GetDeviceRank(
     bool isConformant;
 
     VkPhysicalDeviceType deviceType;
+    VkPhysicalDeviceProperties2KHR physicalDeviceProperties;
     if (physicalDeviceExtensions->KHR_driver_properties || physicalDeviceExtensions->MSFT_layered_driver) {
-        VkPhysicalDeviceProperties2KHR physicalDeviceProperties;
         VkPhysicalDeviceDriverPropertiesKHR physicalDeviceDriverProperties = { 0 };
         VkPhysicalDeviceLayeredDriverPropertiesMSFT physicalDeviceLayeredDriverProperties = { 0 };
         void** ppNext = &physicalDeviceProperties.pNext;
@@ -12170,11 +12149,10 @@ static bool VULKAN_INTERNAL_GetDeviceRank(
             deviceType = physicalDeviceProperties.properties.deviceType;
         }
     } else {
-        VkPhysicalDeviceProperties physicalDeviceProperties;
         renderer->vkGetPhysicalDeviceProperties(
             physicalDevice,
-            &physicalDeviceProperties);
-        deviceType = physicalDeviceProperties.deviceType;
+            &physicalDeviceProperties.properties);
+        deviceType = physicalDeviceProperties.properties.deviceType;
         isConformant = true; // We can't check this, so just assume it's conformant
     }
 
@@ -12193,6 +12171,7 @@ static bool VULKAN_INTERNAL_GetDeviceRank(
      * -flibit
      */
     if (!isConformant) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Device %s is not Vulkan-conformant, skipping", physicalDeviceProperties.properties.deviceName);
         return 0;
     }
 
@@ -12531,6 +12510,10 @@ static Uint8 VULKAN_INTERNAL_DeterminePhysicalDevice(VulkanRenderer *renderer, V
             &renderer->physicalDeviceProperties.properties);
     }
 
+    if (renderer->physicalDeviceProperties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Selected Vulkan device is CPU-based, this is rarely intentional");
+    }
+
     renderer->vkGetPhysicalDeviceMemoryProperties(
         renderer->physicalDevice,
         &renderer->memoryProperties);
@@ -12545,7 +12528,6 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
     VkResult vulkanResult;
     VkDeviceCreateInfo deviceCreateInfo;
     VkPhysicalDeviceFeatures haveDeviceFeatures;
-    VkPhysicalDevicePortabilitySubsetFeaturesKHR portabilityFeatures;
     const char **deviceExtensions;
     Uint32 extensionCount, i;
 
@@ -12581,28 +12563,7 @@ static Uint8 VULKAN_INTERNAL_CreateLogicalDevice(
     // creating the logical device
 
     deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    if (renderer->supports.KHR_portability_subset) {
-        portabilityFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR;
-        portabilityFeatures.pNext = NULL;
-        portabilityFeatures.constantAlphaColorBlendFactors = VK_FALSE;
-        portabilityFeatures.events = VK_FALSE;
-        portabilityFeatures.imageViewFormatReinterpretation = VK_FALSE;
-        portabilityFeatures.imageViewFormatSwizzle = VK_TRUE;
-        portabilityFeatures.imageView2DOn3DImage = VK_FALSE;
-        portabilityFeatures.multisampleArrayImage = VK_FALSE;
-        portabilityFeatures.mutableComparisonSamplers = VK_FALSE;
-        portabilityFeatures.pointPolygons = VK_FALSE;
-        portabilityFeatures.samplerMipLodBias = VK_FALSE; // Technically should be true, but eh
-        portabilityFeatures.separateStencilMaskRef = VK_FALSE;
-        portabilityFeatures.shaderSampleRateInterpolationFunctions = VK_FALSE;
-        portabilityFeatures.tessellationIsolines = VK_FALSE;
-        portabilityFeatures.tessellationPointMode = VK_FALSE;
-        portabilityFeatures.triangleFans = VK_FALSE;
-        portabilityFeatures.vertexAttributeAccessBeyondStride = VK_FALSE;
-        deviceCreateInfo.pNext = &portabilityFeatures;
-    } else {
-        deviceCreateInfo.pNext = NULL;
-    }
+    deviceCreateInfo.pNext = NULL;
     deviceCreateInfo.flags = 0;
     deviceCreateInfo.queueCreateInfoCount = 1;
     deviceCreateInfo.pQueueCreateInfos = &queueCreateInfo;

@@ -592,6 +592,22 @@ static void DestroyLogicalAudioDevice(SDL_LogicalAudioDevice *logdev)
     SDL_free(logdev);
 }
 
+static void FreePhysicalAudioDevice(SDL_AudioDevice *device)
+{
+    if (device->props) {
+        SDL_DestroyProperties(device->props);
+    }
+
+    SDL_DestroyMutex(device->lock);
+    SDL_DestroyCondition(device->close_cond);
+    SDL_free(device->work_buffer);
+    SDL_free(device->chmap);
+    SDL_free(device->container_id);
+    SDL_free(device->unique_id);
+    SDL_free(device->name);
+    SDL_free(device);
+}
+
 // this must not be called while `device` is still in a device list, or while a device's audio thread is still running.
 static void DestroyPhysicalAudioDevice(SDL_AudioDevice *device)
 {
@@ -611,17 +627,7 @@ static void DestroyPhysicalAudioDevice(SDL_AudioDevice *device)
 
     SDL_UnlockMutex(device->lock);  // don't use ReleaseAudioDevice because we don't want to change refcounts while destroying.
 
-    if (device->props) {
-        SDL_DestroyProperties(device->props);
-    }
-
-    SDL_DestroyMutex(device->lock);
-    SDL_DestroyCondition(device->close_cond);
-    SDL_free(device->work_buffer);
-    SDL_free(device->chmap);
-    SDL_free(device->unique_id);
-    SDL_free(device->name);
-    SDL_free(device);
+    FreePhysicalAudioDevice(device);
 }
 
 // Don't hold the device lock when calling this, as we may destroy the device!
@@ -643,7 +649,7 @@ void RefPhysicalAudioDevice(SDL_AudioDevice *device)
     SDL_AtomicIncRef(&device->refcount);
 }
 
-static SDL_AudioDevice *CreatePhysicalAudioDevice(const char *name, const char *unique_id, bool recording, const SDL_AudioSpec *spec, void *handle, SDL_AtomicInt *device_count)
+static SDL_AudioDevice *CreatePhysicalAudioDevice(const char *name, const char *container_id, const char *unique_id, bool recording, const SDL_AudioSpec *spec, void *handle, SDL_AtomicInt *device_count)
 {
     SDL_assert(name != NULL);
 
@@ -654,40 +660,42 @@ static SDL_AudioDevice *CreatePhysicalAudioDevice(const char *name, const char *
         return NULL;  // we're shutting down, don't add any devices that are hotplugged at the last possible moment.
     }
 
-    SDL_AudioDevice *device = (SDL_AudioDevice *)SDL_calloc(1, sizeof(SDL_AudioDevice));
+    SDL_AudioDevice *device = (SDL_AudioDevice *)SDL_calloc(1, sizeof(*device));
     if (!device) {
         return NULL;
     }
 
     device->name = SDL_strdup(name);
     if (!device->name) {
-        SDL_free(device);
+        FreePhysicalAudioDevice(device);
         return NULL;
+    }
+
+    if (container_id) {
+        device->container_id = SDL_strdup(container_id);
+        if (!device->container_id) {
+            FreePhysicalAudioDevice(device);
+            return NULL;
+        }
     }
 
     if (unique_id) {
         device->unique_id = SDL_strdup(unique_id);
         if (!device->unique_id) {
-            SDL_free(device->name);
-            SDL_free(device);
+            FreePhysicalAudioDevice(device);
             return NULL;
         }
     }
 
     device->lock = SDL_CreateMutex();
     if (!device->lock) {
-        SDL_free(device->unique_id);
-        SDL_free(device->name);
-        SDL_free(device);
+        FreePhysicalAudioDevice(device);
         return NULL;
     }
 
     device->close_cond = SDL_CreateCondition();
     if (!device->close_cond) {
-        SDL_DestroyMutex(device->lock);
-        SDL_free(device->unique_id);
-        SDL_free(device->name);
-        SDL_free(device);
+        FreePhysicalAudioDevice(device);
         return NULL;
     }
 
@@ -705,33 +713,29 @@ static SDL_AudioDevice *CreatePhysicalAudioDevice(const char *name, const char *
     SDL_LockRWLockForWriting(current_audio.subsystem_rwlock);
     if (SDL_InsertIntoHashTable(current_audio.device_hash_physical, (const void *) (uintptr_t) device->instance_id, device, false)) {
         SDL_AddAtomicInt(device_count, 1);
+        RefPhysicalAudioDevice(device);  // unref'd on device disconnect.
     } else {
-        SDL_DestroyCondition(device->close_cond);
-        SDL_DestroyMutex(device->lock);
-        SDL_free(device->unique_id);
-        SDL_free(device->name);
-        SDL_free(device);
+        FreePhysicalAudioDevice(device);
         device = NULL;
     }
     SDL_UnlockRWLock(current_audio.subsystem_rwlock);
 
-    RefPhysicalAudioDevice(device);  // unref'd on device disconnect.
     return device;
 }
 
-static SDL_AudioDevice *CreateAudioRecordingDevice(const char *name, const char *unique_id, const SDL_AudioSpec *spec, void *handle)
+static SDL_AudioDevice *CreateAudioRecordingDevice(const char *name, const char *container_id, const char *unique_id, const SDL_AudioSpec *spec, void *handle)
 {
     SDL_assert(current_audio.impl.HasRecordingSupport);
-    return CreatePhysicalAudioDevice(name, unique_id, true, spec, handle, &current_audio.recording_device_count);
+    return CreatePhysicalAudioDevice(name, container_id, unique_id, true, spec, handle, &current_audio.recording_device_count);
 }
 
-static SDL_AudioDevice *CreateAudioPlaybackDevice(const char *name, const char *unique_id, const SDL_AudioSpec *spec, void *handle)
+static SDL_AudioDevice *CreateAudioPlaybackDevice(const char *name, const char *container_id, const char *unique_id, const SDL_AudioSpec *spec, void *handle)
 {
-    return CreatePhysicalAudioDevice(name, unique_id, false, spec, handle, &current_audio.playback_device_count);
+    return CreatePhysicalAudioDevice(name, container_id, unique_id, false, spec, handle, &current_audio.playback_device_count);
 }
 
 // The audio backends call this when a new device is plugged in.
-SDL_AudioDevice *SDL_AddAudioDevice(bool recording, const char *name, const char *unique_id, const SDL_AudioSpec *inspec, void *handle)
+SDL_AudioDevice *SDL_AddAudioDevice(bool recording, const char *name, const char *container_id, const char *unique_id, const SDL_AudioSpec *inspec, void *handle)
 {
     // device handles MUST be unique! If the target reuses the same handle for hardware with both recording and playback interfaces, wrap it in a pointer you SDL_malloc'd!
     SDL_assert(SDL_FindPhysicalAudioDeviceByHandle(handle) == NULL);
@@ -752,7 +756,7 @@ SDL_AudioDevice *SDL_AddAudioDevice(bool recording, const char *name, const char
         spec.freq = (inspec->freq != 0) ? inspec->freq : default_freq;
     }
 
-    SDL_AudioDevice *device = recording ? CreateAudioRecordingDevice(name, unique_id, &spec, handle) : CreateAudioPlaybackDevice(name, unique_id, &spec, handle);
+    SDL_AudioDevice *device = recording ? CreateAudioRecordingDevice(name, container_id, unique_id, &spec, handle) : CreateAudioPlaybackDevice(name, container_id, unique_id, &spec, handle);
 
     // Add a device add event to the pending list, to be pushed when the event queue is pumped (away from any of our internal threads).
     if (device) {
@@ -843,7 +847,7 @@ static void SDLCALL SDL_AudioDeviceDisconnected_OnMainThread(void *userdata)
     ReleaseAudioDevice(device);
 
     if (first_disconnect) {
-        if (pending.next) {  // NULL if event is disabled or disaster struck.
+        if (pending.next) {  // NULL if event is disabled or disaster struck.  !!! FIXME: this isn't checking if the event is disabled atm.
             SDL_LockRWLockForWriting(current_audio.subsystem_rwlock);
             SDL_assert(current_audio.pending_events_tail != NULL);
             SDL_assert(current_audio.pending_events_tail->next == NULL);
@@ -881,6 +885,7 @@ void SDL_AudioDeviceDisconnected(SDL_AudioDevice *device)
 
 static void SDL_AudioThreadDeinit_Default(SDL_AudioDevice *device) { /* no-op. */ }
 static bool SDL_AudioWaitDevice_Default(SDL_AudioDevice *device) { return true; /* no-op. */ }
+static void SDL_AudioUnblockWaitDevice_Default(SDL_AudioDevice *device) { /* no-op. */ }
 static bool SDL_AudioPlayDevice_Default(SDL_AudioDevice *device, const Uint8 *buffer, int buffer_size) { return true; /* no-op. */ }
 static bool SDL_AudioWaitRecordingDevice_Default(SDL_AudioDevice *device) { return true; /* no-op. */ }
 static void SDL_AudioFlushRecording_Default(SDL_AudioDevice *device) { /* no-op. */ }
@@ -900,9 +905,9 @@ static void SDL_AudioDetectDevices_Default(SDL_AudioDevice **default_playback, S
     SDL_assert(current_audio.impl.OnlyHasDefaultPlaybackDevice);
     SDL_assert(current_audio.impl.OnlyHasDefaultRecordingDevice || !current_audio.impl.HasRecordingSupport);
 
-    *default_playback = SDL_AddAudioDevice(false, DEFAULT_PLAYBACK_DEVNAME, NULL, NULL, (void *)((size_t)0x1));
+    *default_playback = SDL_AddAudioDevice(false, DEFAULT_PLAYBACK_DEVNAME, NULL, NULL, NULL, (void *)((size_t)0x1));
     if (current_audio.impl.HasRecordingSupport) {
-        *default_recording = SDL_AddAudioDevice(true, DEFAULT_RECORDING_DEVNAME, NULL, NULL, (void *)((size_t)0x2));
+        *default_recording = SDL_AddAudioDevice(true, DEFAULT_RECORDING_DEVNAME, NULL, NULL, NULL, (void *)((size_t)0x2));
     }
 }
 
@@ -938,6 +943,7 @@ static void CompleteAudioEntryPoints(void)
     FILL_STUB(ThreadInit);
     FILL_STUB(ThreadDeinit);
     FILL_STUB(WaitDevice);
+    FILL_STUB(UnblockWaitDevice);
     FILL_STUB(PlayDevice);
     FILL_STUB(GetDeviceBuf);
     FILL_STUB(WaitRecordingDevice);
@@ -1722,6 +1728,9 @@ SDL_PropertiesID SDL_GetAudioDeviceProperties(SDL_AudioDeviceID devid)
         if (!props) {
             props = *propsptr = SDL_CreateProperties();
             if (props != 0) {  // fill in some basic properties.
+                if (device->container_id) {
+                    SDL_SetStringProperty(props, SDL_PROP_AUDIO_DEVICE_CONTAINER_ID_STRING, device->container_id);
+                }
                 SDL_SetStringProperty(props, SDL_PROP_AUDIO_DEVICE_UNIQUE_ID_STRING, device->unique_id);
             }
         }
@@ -1759,6 +1768,7 @@ static void ClosePhysicalAudioDevice(SDL_AudioDevice *device)
     }
 
     SDL_SetAtomicInt(&device->shutdown, 1);
+    current_audio.impl.UnblockWaitDevice(device);
 
     // YOU MUST PROTECT KEY POINTS WITH SerializePhysicalDeviceClose() WHILE THE THREAD JOINS
     SDL_UnlockMutex(device->lock);
@@ -1831,35 +1841,23 @@ static SDL_AudioFormat ParseAudioFormatString(const char *string)
     return SDL_AUDIO_UNKNOWN;
 }
 
-static void PrepareAudioFormat(bool recording, SDL_AudioSpec *spec)
+static void PrepareAudioFormat(SDL_AudioSpec *spec, const SDL_AudioSpec *devspec)
 {
     if (spec->freq == 0) {
-        spec->freq = recording ? DEFAULT_AUDIO_RECORDING_FREQUENCY : DEFAULT_AUDIO_PLAYBACK_FREQUENCY;
-
         const char *hint = SDL_GetHint(SDL_HINT_AUDIO_FREQUENCY);
-        if (hint) {
-            const int val = SDL_atoi(hint);
-            if (val > 0) {
-                spec->freq = val;
-            }
-        }
+        const int val = hint ? SDL_atoi(hint) : 0;
+        spec->freq = (val > 0) ? val : devspec->freq;
     }
 
     if (spec->channels == 0) {
-        spec->channels = recording ? DEFAULT_AUDIO_RECORDING_CHANNELS : DEFAULT_AUDIO_PLAYBACK_CHANNELS;
-
         const char *hint = SDL_GetHint(SDL_HINT_AUDIO_CHANNELS);
-        if (hint) {
-            const int val = SDL_atoi(hint);
-            if (val > 0) {
-                spec->channels = val;
-            }
-        }
+        const int val = hint ? SDL_atoi(hint) : 0;
+        spec->channels = (val > 0) ? val : devspec->channels;
     }
 
     if (spec->format == 0) {
         const SDL_AudioFormat val = ParseAudioFormatString(SDL_GetHint(SDL_HINT_AUDIO_FORMAT));
-        spec->format = (val != SDL_AUDIO_UNKNOWN) ? val : (recording ? DEFAULT_AUDIO_RECORDING_FORMAT : DEFAULT_AUDIO_PLAYBACK_FORMAT);
+        spec->format = (val != SDL_AUDIO_UNKNOWN) ? val : devspec->format;
     }
 }
 
@@ -1897,8 +1895,12 @@ static bool OpenPhysicalAudioDevice(SDL_AudioDevice *device, const SDL_AudioSpec
     const char *devtypestr = device->recording ? "recording" : "playback";
 
     SDL_AudioSpec spec;
-    SDL_copyp(&spec, inspec ? inspec : &device->default_spec);
-    PrepareAudioFormat(device->recording, &spec);
+    if (inspec) {
+        SDL_copyp(&spec, inspec);
+    } else {
+        SDL_zero(spec);
+    }
+    PrepareAudioFormat(&spec, &device->default_spec);
 
     if (device->currently_opened) {
         SDL_AudioSpec current;
@@ -1944,6 +1946,7 @@ static bool OpenPhysicalAudioDevice(SDL_AudioDevice *device, const SDL_AudioSpec
 
     // These start with the backend's implementation, but we might swap them out with zombie versions later.
     device->WaitDevice = current_audio.impl.WaitDevice;
+    device->UnblockWaitDevice = current_audio.impl.UnblockWaitDevice;
     device->PlayDevice = current_audio.impl.PlayDevice;
     device->GetDeviceBuf = current_audio.impl.GetDeviceBuf;
     device->WaitRecordingDevice = current_audio.impl.WaitRecordingDevice;
