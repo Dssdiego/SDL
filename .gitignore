@@ -181,3 +181,7 @@ test/torturethread
 docs/output
 SDL.tag
 doxygen_warn.txt
+
+build_web/include-revision/SDL3/SDL_revision.h
+
+build_web/include-config-relwithdebinfo/build_config/SDL_build_config.h
